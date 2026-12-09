@@ -64,3 +64,8 @@ security-framework-sys = "2.17"
 
 [build-dependencies]
 bindgen = "0.68"
+
+[dev-dependencies]
+rcgen = { version = "0.14", default-features = false, features = ["ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+time = "0.3"

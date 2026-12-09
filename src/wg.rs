@@ -432,6 +432,7 @@ mod tests {
             dns_domains: vec!["internal.example.com".to_string()],
             dns_policy: config::NetstackDnsPolicy::default(),
             protocol: 0,
+            vpn_api_route: None,
         }
     }
 

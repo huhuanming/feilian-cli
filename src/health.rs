@@ -1288,6 +1288,7 @@ mod tests {
             dns_domains: Vec::new(),
             dns_policy: NetstackDnsPolicy::default(),
             protocol: 0,
+            vpn_api_route: None,
         }
     }
 }

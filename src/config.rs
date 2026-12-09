@@ -12,7 +12,7 @@ use tokio::fs;
 use anyhow::{bail, Context, Result};
 use rand::rngs::OsRng;
 use rand::RngCore;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use zeroize::Zeroize;
 
 use crate::secrets::SecretStore;
@@ -241,6 +241,13 @@ pub struct Config {
     pub conf_file: Option<String>,
     pub state: Option<State>,
     pub vpn_server_name: Option<String>,
+    /// DNS certificate name for HTTPS APIs of VPN gateways advertised by IP.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_vpn_tls_server_name",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub vpn_tls_server_name: Option<String>,
     pub vpn_select_strategy: Option<String>,
     /// Preferred VPN MFA method: "push", "email", "mobile", or "otp". When omitted or
     /// unavailable, the first supported method returned by the server is used.
@@ -289,6 +296,33 @@ pub struct Config {
     pub health_check: Option<HealthCheckConfig>,
     #[serde(skip, default)]
     pub(crate) secret_store: SecretStore,
+}
+
+fn deserialize_vpn_tls_server_name<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let Some(name) = Option::<String>::deserialize(deserializer)? else {
+        return Ok(None);
+    };
+    let valid_labels = name.len() <= 253
+        && name.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        });
+    if !valid_labels
+        || !reqwest::Url::parse(&format!("https://{name}/")).is_ok_and(|url| url.domain().is_some())
+    {
+        return Err(serde::de::Error::custom(
+            "vpn_tls_server_name must be a DNS hostname without a scheme, port, path, or wildcard",
+        ));
+    }
+    Ok(Some(name.to_ascii_lowercase()))
 }
 
 impl fmt::Display for Config {
@@ -593,6 +627,41 @@ mod tests {
         assert!(!contents.contains("password"));
 
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn vpn_tls_server_name_accepts_only_dns_hostnames() {
+        let config_for = |name| {
+            serde_json::from_value::<Config>(serde_json::json!({
+                "company_name": "test",
+                "username": "test",
+                "vpn_tls_server_name": name,
+            }))
+        };
+        let config = config_for(Some("Vpn-1.Example.Test")).unwrap();
+        assert_eq!(
+            config.vpn_tls_server_name.as_deref(),
+            Some("vpn-1.example.test")
+        );
+        assert!(config_for(None).unwrap().vpn_tls_server_name.is_none());
+        for invalid in [
+            "",
+            " vp.example.test",
+            "vp.example.test ",
+            "https://vp.example.test",
+            "vp.example.test:443",
+            "vp.example.test/",
+            "127.0.0.1",
+            "127.1",
+            "[::1]",
+            "::1",
+            "*.example.test",
+            "vpn..example.test",
+            "a_b.example.test",
+            "-vpn.example.test",
+        ] {
+            assert!(config_for(Some(invalid)).is_err(), "accepted {invalid:?}");
+        }
     }
 
     #[test]
@@ -980,6 +1049,8 @@ pub struct WgConf {
 
     // corplink confs
     pub protocol: i32,
+    #[serde(skip)]
+    pub(crate) vpn_api_route: Option<crate::client::VpnApiRoute>,
 }
 
 #[derive(Serialize, Clone, Debug, Default, PartialEq, Eq)]

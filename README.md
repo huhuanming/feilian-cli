@@ -127,6 +127,12 @@ feilian-cli --check-update           # 只读检查 / read-only update check
 
 On a normal start, the npm launcher installs an available update and starts the new version. If checking or installation fails, it continues with the current version.
 
+### VPN 网关证书域名 / VPN gateway certificate hostname
+
+如果企业返回的 VPN 网关地址是 IP，而网关 HTTPS 证书使用域名，可在同一个配置文件中加入 `"vpn_tls_server_name": "vpn.example.com"`。请使用管理员提供的证书域名。CLI 仍直接连接网关下发的 IP 和 API 端口，并使用该域名发送 TLS SNI、设置 HTTP Host 和验证证书。此设置同时适用于 SOCKS5 和 TUN 模式。
+
+If your organization advertises VPN gateways by IP and their HTTPS certificates use a DNS name, add `"vpn_tls_server_name": "vpn.example.com"` to the same configuration file. Use the certificate hostname supplied by your administrator. The CLI connects directly to each advertised gateway IP and API port and uses the hostname for TLS SNI, HTTP Host, and certificate verification. This setting applies to both SOCKS5 and TUN modes.
+
 ## Clash 企业内网分流 / Clash split routing
 
 推荐使用 SOCKS5/netstack 模式：飞连只监听本机代理端口，不创建系统 TUN，不修改 macOS/Linux 系统路由和 DNS，也不需要管理员权限。

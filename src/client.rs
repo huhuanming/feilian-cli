@@ -677,6 +677,8 @@ pub struct Client {
     vpn_push_task: Option<JoinHandle<()>>,
     vpn_push_cookie_fingerprint: Option<HashMap<String, Vec<u8>>>,
     automatic_recovery: bool,
+    #[cfg(test)]
+    vpn_test_root_certificate: Option<reqwest::Certificate>,
 }
 
 type VpnPushWebSocket = WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
@@ -769,13 +771,26 @@ impl VpnPushConnector {
 }
 
 struct VpnProbeResponse {
+    route: VpnApiRoute,
     latency_ms: i64,
     set_cookie_headers: Vec<header::HeaderValue>,
 }
 
 struct SelectedVpn {
     vpn: RespVpnInfo,
-    set_cookie_headers: Vec<header::HeaderValue>,
+    probe: VpnProbeResponse,
+}
+
+#[derive(Clone)]
+pub(crate) struct VpnApiRoute {
+    url: Url,
+    pinned_http: Option<PinnedVpnHttp>,
+}
+
+#[derive(Clone)]
+struct PinnedVpnHttp {
+    client: reqwest::Client,
+    cookies: Arc<CookieStoreMutex>,
 }
 
 unsafe impl Send for Client {}
@@ -935,6 +950,8 @@ impl Client {
             vpn_push_task: None,
             vpn_push_cookie_fingerprint: None,
             automatic_recovery: false,
+            #[cfg(test)]
+            vpn_test_root_certificate: None,
         })
     }
 
@@ -1123,36 +1140,57 @@ impl Client {
         ))
     }
 
+    fn forwards_tenant_cookies(api: &ApiName, pinned: bool) -> bool {
+        matches!(api, ApiName::ConnectVPN)
+            || (pinned && matches!(api, ApiName::KeepAliveVPN | ApiName::DisconnectVPN))
+    }
+
     fn cookie_header_for_request(
         &self,
         api: &ApiName,
         url: &Url,
+        pinned_http: Option<&PinnedVpnHttp>,
     ) -> Result<Option<header::HeaderValue>> {
-        let endpoint_cookies = self.shared_cookie_header_for_url(url)?;
-        if matches!(api, ApiName::ConnectVPN) {
+        let endpoint_cookies = match pinned_http {
+            Some(http) => ReqwestCookieStore::cookies(http.cookies.as_ref(), url),
+            None => self.shared_cookie_header_for_url(url)?,
+        };
+        let cookies = if Self::forwards_tenant_cookies(api, pinned_http.is_some()) {
             let tenant_url = self.server_url()?;
-            let shared_cookies = Self::merge_cookie_headers(
+            Self::merge_cookie_headers(
                 self.shared_cookie_header_for_url(&tenant_url)?,
                 endpoint_cookies,
-            )?;
-            return Self::join_cookie_headers(
-                Some(self.custom_device_cookie_header()?),
-                shared_cookies,
-            );
-        }
-        Self::join_cookie_headers(Some(self.custom_device_cookie_header()?), endpoint_cookies)
+            )?
+        } else {
+            endpoint_cookies
+        };
+        Self::join_cookie_headers(Some(self.custom_device_cookie_header()?), cookies)
+    }
+
+    fn csrf_token_from_cookie_header(
+        cookie_header: Option<&header::HeaderValue>,
+    ) -> Result<Option<header::HeaderValue>> {
+        let Some(cookie_header) = cookie_header else {
+            return Ok(None);
+        };
+        cookie_header
+            .to_str()
+            .context("invalid Cookie header")?
+            .split(';')
+            .map(str::trim)
+            .find_map(|cookie| cookie.strip_prefix("csrf-token="))
+            .map(|value| {
+                header::HeaderValue::from_str(value).context("invalid csrf-token header value")
+            })
+            .transpose()
     }
 
     fn csrf_token_for_url(&self, url: &Url) -> Result<Option<header::HeaderValue>> {
-        self.cookie_value_for_url(url, "csrf-token")
-            .and_then(|value| {
-                value
-                    .map(|value| {
-                        header::HeaderValue::from_str(&value)
-                            .context("invalid csrf-token header value")
-                    })
-                    .transpose()
+        self.cookie_value_for_url(url, "csrf-token")?
+            .map(|value| {
+                header::HeaderValue::from_str(&value).context("invalid csrf-token header value")
             })
+            .transpose()
     }
 
     fn jwt_token_for_request(&self, api: &ApiName) -> Result<Option<header::HeaderValue>> {
@@ -1272,7 +1310,20 @@ impl Client {
         let url = self
             .api_url
             .get_api_url_with_offset(&api, self.date_offset_sec);
-        self.request_at(api, url, body).await
+        self.request_at(api, url, body, None).await
+    }
+
+    async fn request_vpn<T: DeserializeOwned + fmt::Debug>(
+        &mut self,
+        api: ApiName,
+        route: &VpnApiRoute,
+        body: Map<String, Value>,
+    ) -> Result<Resp<T>> {
+        let mut api_url = self.api_url.clone();
+        api_url.vpn_param.url = route.url.as_str().trim_end_matches('/').to_string();
+        let url = api_url.get_api_url_with_offset(&api, self.date_offset_sec);
+        self.request_at(api, url, Some(body), route.pinned_http.as_ref())
+            .await
     }
 
     async fn request_at<T: DeserializeOwned + fmt::Debug>(
@@ -1280,6 +1331,7 @@ impl Client {
         api: ApiName,
         url: String,
         body: Option<Map<String, Value>>,
+        pinned_http: Option<&PinnedVpnHttp>,
     ) -> Result<Resp<T>> {
         let sensitive_qr_request = matches!(&api, ApiName::LoginQrToken | ApiName::LoginQrCheck);
         let sensitive_response = sensitive_qr_request || matches!(&api, ApiName::Setting);
@@ -1291,8 +1343,12 @@ impl Client {
             })
             .transpose()?;
         let method = if body.is_some() { "POST" } else { "GET" };
-        let cookie_header = self.cookie_header_for_request(&api, &parsed_url)?;
-        let csrf_token = self.csrf_token_for_url(&parsed_url)?;
+        let cookie_header = self.cookie_header_for_request(&api, &parsed_url, pinned_http)?;
+        let csrf_token = if pinned_http.is_some() {
+            Self::csrf_token_from_cookie_header(cookie_header.as_ref())?
+        } else {
+            self.csrf_token_for_url(&parsed_url)?
+        };
         let jwt_token = self.jwt_token_for_request(&api)?;
         let sign_header = self.sign_request(
             &api,
@@ -1304,13 +1360,13 @@ impl Client {
             jwt_token.as_ref(),
         )?;
 
+        let http = pinned_http.map_or(&self.c, |http| &http.client);
         let mut rb = match body {
-            Some(body) => self
-                .c
+            Some(body) => http
                 .post(url)
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(body),
-            None => self.c.get(url),
+            None => http.get(url),
         };
         if let Some(cookie_header) = cookie_header {
             rb = rb.header(header::COOKIE, cookie_header);
@@ -1336,6 +1392,12 @@ impl Client {
         };
 
         if !resp.status().is_success() {
+            if pinned_http.is_some() && resp.status().is_redirection() {
+                bail!(
+                    "VPN node returned a redirect for {api:?}: {}",
+                    resp.status()
+                );
+            }
             if self.automatic_recovery {
                 if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
                     return Err(RecoveryRateLimited.into());
@@ -1365,7 +1427,9 @@ impl Client {
         set_cookie_names.dedup();
         if !set_cookie_names.is_empty() {
             log::info!("api {api:?} updated cookies: {set_cookie_names:?}");
-            self.save_cookie()?;
+            if pinned_http.is_none() {
+                self.save_cookie()?;
+            }
         }
         let text = resp
             .text()
@@ -1902,7 +1966,7 @@ impl Client {
                 .api_url
                 .get_qr_check_url_with_offset(&token, self.date_offset_sec)?;
             let resp = self
-                .request_at::<RespQrCheck>(ApiName::LoginQrCheck, check_url, None)
+                .request_at::<RespQrCheck>(ApiName::LoginQrCheck, check_url, None, None)
                 .await?;
             match resp.code {
                 0 => {
@@ -2066,13 +2130,13 @@ impl Client {
                             index,
                             SelectedVpn {
                                 vpn,
-                                set_cookie_headers: response.set_cookie_headers,
+                                probe: response,
                             },
                         ));
                     }
                 }
                 Err(err) => {
-                    log::warn!("failed to ping {}:{}: {}", vpn.ip, vpn.api_port, err);
+                    log::warn!("failed to ping {}:{}: {err:#}", vpn.ip, vpn.api_port);
                 }
             }
         }
@@ -2116,11 +2180,11 @@ impl Client {
                         );
                         return Some(SelectedVpn {
                             vpn,
-                            set_cookie_headers: response.set_cookie_headers,
+                            probe: response,
                         });
                     }
                     Err(err) => {
-                        log::warn!("failed to ping {}:{}: {}", vpn.ip, vpn.api_port, err);
+                        log::warn!("failed to ping {}:{}: {err:#}", vpn.ip, vpn.api_port);
                     }
                 }
             }
@@ -2157,10 +2221,40 @@ impl Client {
         self.cookie_header_for_url(&server_url)
     }
 
-    fn prepare_vpn_endpoint(&mut self, ip: &str, api_port: u16) -> Result<Url> {
-        let url = self.vpn_endpoint_url(ip, api_port)?;
-        self.api_url.vpn_param.url = url.to_string().trim_end_matches('/').to_string();
-        Ok(url)
+    fn vpn_api_route(&self, host: &str, api_port: u16) -> Result<VpnApiRoute> {
+        let mut url = self.vpn_endpoint_url(host, api_port)?;
+        let mut pinned_http = None;
+        if let (Some(name), "https", None) = (
+            self.conf.vpn_tls_server_name.as_deref(),
+            url.scheme(),
+            url.domain(),
+        ) {
+            let ip = url
+                .host_str()
+                .context("missing VPN endpoint IP")?
+                .trim_matches(['[', ']'])
+                .parse::<IpAddr>()
+                .context("invalid VPN endpoint IP")?;
+            url.set_host(Some(name))
+                .context("failed to set VPN TLS server name")?;
+            // Nodes may share the DNS name with each other or with the tenant.
+            // Keep each node's connection pool and cookies scoped to its advertised address.
+            let cookies = Arc::new(CookieStoreMutex::new(CookieStore::default()));
+            let builder = corplink_client_builder(self.conf.insecure)
+                .resolve(name, SocketAddr::new(ip, api_port))
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .cookie_provider(Arc::clone(&cookies));
+            #[cfg(test)]
+            let builder = if let Some(certificate) = &self.vpn_test_root_certificate {
+                builder.add_root_certificate(certificate.clone())
+            } else {
+                builder
+            };
+            let client = builder.build().context("build VPN node HTTP client")?;
+            pinned_http = Some(PinnedVpnHttp { client, cookies });
+        }
+        Ok(VpnApiRoute { url, pinned_http })
     }
 
     fn store_vpn_probe_cookies(
@@ -2174,39 +2268,53 @@ impl Client {
 
     // ping vpn and return latency in ms. Will return Err on error
     async fn ping_vpn(&self, ip: &str, api_port: u16) -> Result<VpnProbeResponse> {
-        let endpoint_url = self.vpn_endpoint_url(ip, api_port)?;
+        let route = self.vpn_api_route(ip, api_port)?;
         let mut api_url = self.api_url.clone();
-        api_url.vpn_param.url = endpoint_url.to_string().trim_end_matches('/').to_string();
+        api_url.vpn_param.url = route.url.as_str().trim_end_matches('/').to_string();
 
-        let mut request = self
-            .probe_client
-            .get(api_url.get_api_url_with_offset(&ApiName::PingVPN, self.date_offset_sec));
+        let http = route
+            .pinned_http
+            .as_ref()
+            .map_or(&self.probe_client, |http| &http.client);
+        let mut request =
+            http.get(api_url.get_api_url_with_offset(&ApiName::PingVPN, self.date_offset_sec));
         if let Some(cookies) = self.tenant_cookie_header()? {
             request = request.header(header::COOKIE, cookies);
+        }
+        if route.pinned_http.is_some() {
+            let tenant_url = self.server_url()?;
+            if let Some(csrf_token) = self.csrf_token_for_url(&tenant_url)? {
+                request = request.header("csrf-token", csrf_token);
+            }
         }
 
         let started = Instant::now();
         let response = request.send().await.context("VPN probe request failed")?;
         let status = response.status();
-        let set_cookie_headers = response
-            .headers()
-            .get_all(header::SET_COOKIE)
-            .iter()
-            .cloned()
-            .collect();
+        if !status.is_success() {
+            bail!("VPN probe returned HTTP status {status}");
+        }
+        let set_cookie_headers = if route.pinned_http.is_none() {
+            response
+                .headers()
+                .get_all(header::SET_COOKIE)
+                .iter()
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
         let body = response
             .text()
             .await
             .context("failed to read VPN probe response body")?;
         let latency_ms = started.elapsed().as_millis().min(i64::MAX as u128) as i64;
 
-        if !status.is_success() {
-            bail!("VPN probe returned HTTP status {status}");
-        }
-        let resp: Resp<Value> = serde_json::from_str(&body)
-            .with_context(|| format!("failed to parse VPN probe response: {body}"))?;
+        let resp: Resp<Value> =
+            serde_json::from_str(&body).context("failed to parse VPN probe response")?;
         match resp.code {
             0 => Ok(VpnProbeResponse {
+                route,
                 latency_ms,
                 set_cookie_headers,
             }),
@@ -2218,7 +2326,10 @@ impl Client {
         }
     }
 
-    async fn fetch_peer_info(&mut self) -> Result<(RespWgInfo, String, String)> {
+    async fn fetch_peer_info(
+        &mut self,
+        route: &VpnApiRoute,
+    ) -> Result<(RespWgInfo, String, String)> {
         let mut otp = String::new();
         if let Some(code) = &self.conf.code {
             if !code.is_empty() {
@@ -2256,7 +2367,7 @@ impl Client {
         let (mut public_key, mut private_key) = utils::gen_wg_keypair();
         let m = vpn_connect_body(&public_key, &otp, &route_mode, &smac);
         let mut resp = self
-            .request::<RespWgInfo>(ApiName::ConnectVPN, Some(m))
+            .request_vpn::<RespWgInfo>(ApiName::ConnectVPN, route, m)
             .await?;
         if resp.code == VPN_MFA_REQUIRED_CODE {
             if self.automatic_recovery {
@@ -2267,7 +2378,7 @@ impl Client {
             (public_key, private_key) = utils::gen_wg_keypair();
             let retry = vpn_connect_body(&public_key, "", &route_mode, &smac);
             resp = self
-                .request::<RespWgInfo>(ApiName::ConnectVPN, Some(retry))
+                .request_vpn::<RespWgInfo>(ApiName::ConnectVPN, route, retry)
                 .await?;
         }
         match resp.code {
@@ -2563,12 +2674,12 @@ impl Client {
             None => self.get_first_available_vpn(filtered_vpn).await,
         };
 
-        let selected_vpn = vpn.context("no vpn available")?;
-        let vpn = &selected_vpn.vpn;
-        let endpoint_url = self.prepare_vpn_endpoint(&vpn.ip, vpn.api_port)?;
-        // Persist only cookies returned by the selected endpoint probe.
-        self.store_vpn_probe_cookies(&selected_vpn.set_cookie_headers, &endpoint_url)?;
-        self.save_cookie()?;
+        let SelectedVpn { vpn, probe } = vpn.context("no vpn available")?;
+        if probe.route.pinned_http.is_none() {
+            // Keep the legacy shared cookie store for gateways without a TLS name override.
+            self.store_vpn_probe_cookies(&probe.set_cookie_headers, &probe.route.url)?;
+            self.save_cookie()?;
+        }
         let vpn_addr = match vpn.ip.parse::<IpAddr>() {
             Ok(ip) => SocketAddr::new(ip, vpn.vpn_port).to_string(),
             Err(_) => format!("{}:{}", vpn.ip, vpn.vpn_port),
@@ -2584,7 +2695,7 @@ impl Client {
         );
 
         log::info!("try to get wg conf from remote");
-        let (wg_info, public_key, private_key) = self.fetch_peer_info().await?;
+        let (wg_info, public_key, private_key) = self.fetch_peer_info(&probe.route).await?;
         let mtu = wg_info.setting.vpn_mtu;
         let primary_dns = wg_info.setting.vpn_dns;
         let backup_dns = wg_info.setting.vpn_dns_backup;
@@ -2810,6 +2921,7 @@ impl Client {
                     _ => 0,
                 },
             },
+            vpn_api_route: Some(probe.route),
         };
         Ok(wg_conf)
     }
@@ -2841,8 +2953,12 @@ impl Client {
         );
         m.insert("type".to_string(), json!("100"));
 
+        let route = conf
+            .vpn_api_route
+            .as_ref()
+            .context("missing VPN API route")?;
         let resp = self
-            .request::<Map<String, Value>>(ApiName::KeepAliveVPN, Some(m))
+            .request_vpn::<Map<String, Value>>(ApiName::KeepAliveVPN, route, m)
             .await?;
         match resp.code {
             0 => Ok(()),
@@ -2866,16 +2982,22 @@ impl Client {
             }),
         );
         m.insert("type".to_string(), json!("101"));
+        let route = wg_conf
+            .vpn_api_route
+            .as_ref()
+            .context("missing VPN API route")?;
         let resp = self
-            .request::<Map<String, Value>>(ApiName::DisconnectVPN, Some(m))
+            .request_vpn::<Map<String, Value>>(ApiName::DisconnectVPN, route, m)
             .await?;
         match resp.code {
-            0 => Ok(()),
-            _ => bail!(format!(
-                "failed to fetch peer info with error {}: {}",
-                resp.code,
+            0 => {
+                log::info!("VPN disconnect report accepted");
+                Ok(())
+            }
+            code => bail!(
+                "VPN disconnect report rejected with error {code}: {}",
                 resp.message.unwrap_or_default()
-            )),
+            ),
         }
     }
 
@@ -2956,7 +3078,7 @@ mod tests {
         Client, ReqwestCookieStore, VpnPushConnector, WebSocketEvent,
     };
     use crate::api::{ApiName, ApiUrl};
-    use crate::config::{Config, NetstackDnsPolicy, RouteMode};
+    use crate::config::{Config, NetstackDnsPolicy, RouteMode, WgConf};
     use crate::resp::{RespCentralDns, RespVpnInfo, RespVpnMfaType};
     use crate::secrets::SecretStore;
     use crate::utils::apply_route_filters;
@@ -3004,6 +3126,343 @@ mod tests {
         .unwrap();
         conf.insecure = insecure;
         conf
+    }
+
+    const VPN_TEST_TLS_NAME: &str = "gateway.example.test";
+
+    fn pinned_vpn_test_client(name: &str, trust_root: Option<reqwest::Certificate>) -> Client {
+        let conf = serde_json::from_value(json!({
+            "company_name": "test", "username": "test", "device_id": "test-device",
+            "device_name": "Test", "server": format!("https://{VPN_TEST_TLS_NAME}"),
+            "vpn_tls_server_name": name,
+        }))
+        .unwrap();
+        let mut client = Client::new(conf).unwrap();
+        client.vpn_test_root_certificate = trust_root;
+        client
+    }
+
+    fn pinned_vpn_test_tls() -> (Arc<rustls::ServerConfig>, reqwest::Certificate) {
+        use rcgen::{
+            BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer,
+            KeyPair, KeyUsagePurpose,
+        };
+
+        let now = time::OffsetDateTime::now_utc();
+        let mut ca = CertificateParams::default();
+        ca.not_before = now - time::Duration::days(1);
+        ca.not_after = now + time::Duration::days(1);
+        ca.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+        ca.key_usages = vec![KeyUsagePurpose::KeyCertSign];
+        ca.distinguished_name
+            .push(DnType::CommonName, "Feilian VPN test CA");
+        let ca_key = KeyPair::generate().unwrap();
+        let root = ca.self_signed(&ca_key).unwrap();
+        let issuer = Issuer::new(ca, ca_key);
+
+        let mut leaf = CertificateParams::new(vec![VPN_TEST_TLS_NAME.to_string()]).unwrap();
+        leaf.not_before = now - time::Duration::days(1);
+        leaf.not_after = now + time::Duration::days(1);
+        leaf.distinguished_name
+            .push(DnType::CommonName, VPN_TEST_TLS_NAME);
+        leaf.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+        leaf.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        let leaf_key = KeyPair::generate().unwrap();
+        let cert = leaf.signed_by(&leaf_key, &issuer).unwrap();
+        let server = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.der().clone()],
+                rustls::pki_types::PrivatePkcs8KeyDer::from(leaf_key.serialize_der()).into(),
+            )
+            .unwrap();
+        let root = reqwest::Certificate::from_der(root.der().as_ref()).unwrap();
+        (Arc::new(server), root)
+    }
+
+    fn start_pinned_vpn_server(
+        listener: std::net::TcpListener,
+        tls: Arc<rustls::ServerConfig>,
+        request_count: usize,
+        mut response: impl FnMut(usize, &str) -> String + Send + 'static,
+    ) -> std::thread::JoinHandle<Vec<String>> {
+        use std::io::{BufRead, BufReader, Read, Write};
+
+        listener.set_nonblocking(true).unwrap();
+        std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for index in 0..request_count {
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                let socket = loop {
+                    match listener.accept() {
+                        Ok((socket, _)) => break socket,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            assert!(
+                                std::time::Instant::now() < deadline,
+                                "VPN test server did not receive a connection"
+                            );
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(error) => panic!("VPN test server accept failed: {error}"),
+                    }
+                };
+                socket.set_nonblocking(false).unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                socket
+                    .set_write_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let connection = rustls::ServerConnection::new(Arc::clone(&tls)).unwrap();
+                let stream = rustls::StreamOwned::new(connection, socket);
+                let mut stream = BufReader::new(stream);
+                let mut request = String::new();
+                let mut content_length = 0;
+                loop {
+                    let mut line = String::new();
+                    if stream.read_line(&mut line).unwrap_or_default() == 0 {
+                        return requests;
+                    }
+                    request.push_str(&line);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        content_length = value.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; content_length];
+                stream.read_exact(&mut body).unwrap();
+                request.push_str(std::str::from_utf8(&body).unwrap());
+                assert_eq!(stream.get_ref().conn.server_name(), Some(VPN_TEST_TLS_NAME));
+                stream
+                    .get_mut()
+                    .write_all(response(index, &request).as_bytes())
+                    .unwrap();
+                requests.push(request);
+            }
+            requests
+        })
+    }
+
+    fn vpn_test_response(headers: &str, body: &str) -> String {
+        format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n{headers}Connection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    fn vpn_test_request_header<'a>(request: &'a str, name: &str) -> Option<&'a str> {
+        let (headers, _) = request.split_once("\r\n\r\n")?;
+        headers.lines().find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.eq_ignore_ascii_case(name).then(|| value.trim())
+        })
+    }
+
+    fn vpn_test_request_cookies(request: &str) -> impl Iterator<Item = &str> {
+        vpn_test_request_header(request, "Cookie")
+            .into_iter()
+            .flat_map(|cookies| cookies.split("; "))
+    }
+
+    fn assert_vpn_test_csrf_matches_cookie(request: &str) -> &str {
+        let tokens = vpn_test_request_cookies(request)
+            .filter_map(|cookie| cookie.strip_prefix("csrf-token="))
+            .collect::<Vec<_>>();
+        let [token] = tokens.as_slice() else {
+            panic!("expected a single CSRF cookie in {request}");
+        };
+        assert_eq!(vpn_test_request_header(request, "csrf-token"), Some(*token));
+        token
+    }
+
+    #[tokio::test]
+    async fn pinned_vpn_uses_winning_address_tls_name_and_isolated_cookies() {
+        const OK: &str = r#"{"code":0}"#;
+        let (tls, root) = pinned_vpn_test_tls();
+        let winner_socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let winner_addr = winner_socket.local_addr().unwrap();
+        let other_socket = std::net::TcpListener::bind(("::1", winner_addr.port()))
+            .or_else(|_| std::net::TcpListener::bind("127.0.0.1:0"))
+            .unwrap();
+        let other_addr = other_socket.local_addr().unwrap();
+        let (other_probed, wait_for_other) = std::sync::mpsc::channel();
+        let winner =
+            start_pinned_vpn_server(winner_socket, Arc::clone(&tls), 4, move |index, request| {
+                if index >= 2
+                    && !vpn_test_request_cookies(request)
+                        .any(|cookie| cookie == "vpn-token=tenant-jwt")
+                {
+                    return vpn_test_response(
+                        "",
+                        r#"{"code":10220001,"message":"Cookies are missing"}"#,
+                    );
+                }
+                let headers = match index {
+                    0 => {
+                        wait_for_other.recv_timeout(Duration::from_secs(5)).unwrap();
+                        concat!(
+                            "Set-Cookie: session=winner; Secure; HttpOnly; Path=/vpn\r\n",
+                            "Set-Cookie: csrf-token=winner-root-csrf; Secure; Path=/\r\n",
+                            "Set-Cookie: csrf-token=winner-vpn-csrf; Secure; Path=/vpn\r\n"
+                        )
+                    }
+                    2 => concat!(
+                        "Set-Cookie: csrf-token=; Max-Age=0; Secure; Path=/\r\n",
+                        "Set-Cookie: csrf-token=; Max-Age=0; Secure; Path=/vpn\r\n"
+                    ),
+                    // Connect and disconnect succeed without setting cookies.
+                    _ => "",
+                };
+                vpn_test_response(headers, OK)
+            });
+        let other = start_pinned_vpn_server(other_socket, tls, 1, move |_, _| {
+            other_probed.send(()).unwrap();
+            vpn_test_response(
+                concat!(
+                    "Set-Cookie: session=other-node; Secure; Path=/vpn\r\n",
+                    "Set-Cookie: other-node-cookie=unselected; Secure; Path=/vpn\r\n"
+                ),
+                OK,
+            )
+        });
+        let mut client = pinned_vpn_test_client(VPN_TEST_TLS_NAME, Some(root));
+        {
+            let server = client.server_url().unwrap();
+            let mut cookies = client.cookie.lock().unwrap();
+            for (name, value) in [("session", "tenant"), ("vpn-token", "tenant-jwt")] {
+                cookies
+                    .insert_raw(&RawCookie::new(name, value), &server)
+                    .unwrap();
+            }
+            let parent_domain_csrf =
+                RawCookie::parse("csrf-token=tenant-csrf; Domain=example.test; Path=/; Secure")
+                    .unwrap();
+            cookies.insert_raw(&parent_domain_csrf, &server).unwrap();
+        }
+        let mut other_candidate = vpn_info(other_addr.port(), "other");
+        other_candidate.ip = other_addr.ip().to_string();
+        let selected = client
+            .get_first_available_vpn(vec![
+                vpn_info(winner_addr.port(), "winner"),
+                other_candidate,
+            ])
+            .await
+            .unwrap();
+        assert_eq!(selected.vpn.en_name, "winner");
+        let route = selected.probe.route;
+        client
+            .request_vpn::<serde_json::Value>(ApiName::ConnectVPN, &route, serde_json::Map::new())
+            .await
+            .unwrap();
+        let wg_conf = WgConf {
+            address: "10.0.0.2/32".into(),
+            address6: String::new(),
+            peer_address: "192.0.2.1:51820".into(),
+            mtu: 1280,
+            public_key: "test-key".into(),
+            private_key: String::new(),
+            peer_key: String::new(),
+            allowed_ips: Vec::new(),
+            routes: Vec::new(),
+            dns: String::new(),
+            dns_domains: Vec::new(),
+            dns_policy: NetstackDnsPolicy::default(),
+            protocol: 0,
+            vpn_api_route: Some(route),
+        };
+        let keep_alive = client.report_vpn_status(&wg_conf).await;
+        let disconnect = client.disconnect_vpn(&wg_conf).await;
+        assert!(
+            keep_alive.is_ok() && disconnect.is_ok(),
+            "keep alive: {keep_alive:?}, disconnect: {disconnect:?}"
+        );
+
+        let requests = winner.join().unwrap();
+        let other_requests = other.join().unwrap();
+        for (request, port) in [
+            (&requests[0], winner_addr.port()),
+            (&other_requests[0], other_addr.port()),
+        ] {
+            assert!(request.starts_with("GET /vpn/ping?"), "{request}");
+            assert!(request.contains(&format!("host: {VPN_TEST_TLS_NAME}:{port}\r\n")));
+            assert!(request.contains("session=tenant"));
+            assert!(
+                vpn_test_request_cookies(request).any(|cookie| cookie == "csrf-token=tenant-csrf")
+            );
+            assert_eq!(vpn_test_request_header(request, "csrf-token"), None);
+            assert!(!request.contains("session=winner") && !request.contains("session=other-node"));
+        }
+        let connect = &requests[1];
+        assert!(connect.starts_with("POST /vpn/conn?"), "{connect}");
+        assert!(connect.contains("session=winner"));
+        assert!(!connect.contains("session=tenant") && !connect.contains("session=other-node"));
+        assert!(matches!(
+            assert_vpn_test_csrf_matches_cookie(connect),
+            "winner-root-csrf" | "winner-vpn-csrf"
+        ));
+        assert_eq!(
+            vpn_test_request_header(connect, "jwt-token"),
+            Some("tenant-jwt")
+        );
+        assert!(connect.contains("sign: v1;"));
+        for (report, kind) in [(&requests[2], "100"), (&requests[3], "101")] {
+            assert!(report.starts_with("POST /vpn/report?"), "{report}");
+            let cookies = vpn_test_request_cookies(report).collect::<Vec<_>>();
+            assert!(cookies.contains(&"device_id=test-device"));
+            assert!(cookies.contains(&"session=winner"));
+            assert!(cookies.contains(&"vpn-token=tenant-jwt"));
+            assert!(!cookies.contains(&"session=tenant"));
+            assert!(!cookies.contains(&"session=other-node"));
+            assert!(!cookies.contains(&"other-node-cookie=unselected"));
+            assert_eq!(vpn_test_request_header(report, "jwt-token"), None);
+            assert_eq!(vpn_test_request_header(report, "sign"), None);
+            assert!(report.contains(&format!(r#""type":"{kind}""#)));
+        }
+        assert!(matches!(
+            assert_vpn_test_csrf_matches_cookie(&requests[2]),
+            "winner-root-csrf" | "winner-vpn-csrf"
+        ));
+        assert_eq!(
+            assert_vpn_test_csrf_matches_cookie(&requests[3]),
+            "tenant-csrf"
+        );
+        let tenant_cookies = client.tenant_cookie_header().unwrap().unwrap();
+        let tenant_cookies = tenant_cookies.to_str().unwrap();
+        assert!(tenant_cookies.contains("session=tenant"));
+        assert!(tenant_cookies.contains("csrf-token=tenant-csrf"));
+        assert!(!tenant_cookies.contains("session=winner"));
+        assert!(!tenant_cookies.contains("other-node-cookie=unselected"));
+    }
+
+    #[tokio::test]
+    async fn pinned_vpn_rejects_wrong_name_untrusted_chain_and_redirects() {
+        let (tls, root) = pinned_vpn_test_tls();
+        for (name, trust_root) in [
+            ("other.example.test", Some(root.clone())),
+            (VPN_TEST_TLS_NAME, None),
+        ] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = start_pinned_vpn_server(listener, Arc::clone(&tls), 1, |_, _| {
+                vpn_test_response("", r#"{"code":0}"#)
+            });
+            let client = pinned_vpn_test_client(name, trust_root);
+            assert!(client.ping_vpn("127.0.0.1", port).await.is_err());
+            assert!(server.join().unwrap().is_empty());
+        }
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = start_pinned_vpn_server(listener, tls, 1, |_, _| {
+            "HTTP/1.1 302 Found\r\nLocation: /elsewhere\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into()
+        });
+        let client = pinned_vpn_test_client(VPN_TEST_TLS_NAME, Some(root));
+        match client.ping_vpn("127.0.0.1", port).await {
+            Ok(_) => panic!("VPN probe accepted a redirect"),
+            Err(error) => assert!(error.to_string().contains("HTTP status 302"), "{error:#}"),
+        }
+        assert_eq!(server.join().unwrap().len(), 1);
     }
 
     #[tokio::test]
@@ -3549,7 +4008,7 @@ mod tests {
     }
 
     #[test]
-    fn connect_request_forwards_login_cookies_to_vpn_endpoint() {
+    fn unpinned_connect_forwards_tenant_cookies_but_reports_use_endpoint_cookies() {
         let client = test_client();
         let server = Url::parse("http://127.0.0.1").unwrap();
         let endpoint = Url::parse("http://192.0.2.1:80/vpn/conn").unwrap();
@@ -3564,7 +4023,7 @@ mod tests {
         }
 
         let header = client
-            .cookie_header_for_request(&ApiName::ConnectVPN, &endpoint)
+            .cookie_header_for_request(&ApiName::ConnectVPN, &endpoint, None)
             .unwrap()
             .unwrap();
         let header = header.to_str().unwrap();
@@ -3572,6 +4031,18 @@ mod tests {
         assert!(header.starts_with("device_id=test-device; device_name=Test+Mac; "));
         assert!(header.contains("session=login-session"));
         assert!(header.contains("vpn-token=endpoint-token"));
+
+        let report = endpoint.join("report").unwrap();
+        for api in [ApiName::KeepAliveVPN, ApiName::DisconnectVPN] {
+            let header = client
+                .cookie_header_for_request(&api, &report, None)
+                .unwrap()
+                .unwrap();
+            let header = header.to_str().unwrap();
+            assert!(header.starts_with("device_id=test-device; device_name=Test+Mac; "));
+            assert!(header.contains("vpn-token=endpoint-token"));
+            assert!(!header.contains("session=login-session"));
+        }
     }
 
     #[test]
@@ -3651,7 +4122,7 @@ mod tests {
         .expect("no VPN was selected");
 
         assert_eq!(selected.vpn.en_name, "first");
-        assert!(selected.set_cookie_headers[0]
+        assert!(selected.probe.set_cookie_headers[0]
             .to_str()
             .unwrap()
             .starts_with("vpn_session=first"));
@@ -3666,13 +4137,10 @@ mod tests {
             let cookie_store = client.cookie.lock().unwrap();
             assert!(cookie_store.get("127.0.0.1", "/", "vpn_session").is_none());
         }
-        let endpoint_url = client
-            .vpn_endpoint_url(&selected.vpn.ip, selected.vpn.api_port)
-            .unwrap();
         ReqwestCookieStore::set_cookies(
             client.cookie.as_ref(),
-            &mut selected.set_cookie_headers.iter(),
-            &endpoint_url,
+            &mut selected.probe.set_cookie_headers.iter(),
+            &selected.probe.route.url,
         );
         {
             let cookie_store = client.cookie.lock().unwrap();
@@ -3709,7 +4177,7 @@ mod tests {
         .expect("no VPN was selected");
 
         assert_eq!(selected.vpn.en_name, "fast");
-        assert!(selected.set_cookie_headers[0]
+        assert!(selected.probe.set_cookie_headers[0]
             .to_str()
             .unwrap()
             .starts_with("vpn_session=fast"));
@@ -3728,7 +4196,7 @@ mod tests {
             .vpn_endpoint_url("vpn-node.example.com", 8443)
             .unwrap();
         let ipv4_endpoint = client.vpn_endpoint_url("192.0.2.1", 8443).unwrap();
-        let ipv6_endpoint = client.prepare_vpn_endpoint("2001:db8::1", 8443).unwrap();
+        let ipv6_endpoint = client.vpn_endpoint_url("2001:db8::1", 8443).unwrap();
         let ipv6_cookies = ReqwestCookieStore::cookies(client.cookie.as_ref(), &ipv6_endpoint);
         let tenant_cookies = client
             .tenant_cookie_header()
@@ -3746,6 +4214,28 @@ mod tests {
         assert_eq!(ipv6_endpoint.as_str(), "https://[2001:db8::1]:8443/");
         assert!(ipv6_cookies.is_none());
         assert!(tenant_cookies.contains("device_id=test-device"));
+    }
+
+    #[test]
+    fn vpn_tls_name_only_applies_to_https_ip_endpoints() {
+        let mut client = pinned_vpn_test_client(VPN_TEST_TLS_NAME, None);
+        let ipv6 = client.vpn_api_route("2001:db8::1", 443).unwrap();
+        assert_eq!(ipv6.url.as_str(), "https://gateway.example.test/");
+        assert!(ipv6.pinned_http.is_some());
+
+        let hostname = client
+            .vpn_api_route("advertised.example.test", 8443)
+            .unwrap();
+        assert_eq!(
+            hostname.url.as_str(),
+            "https://advertised.example.test:8443/"
+        );
+        assert!(hostname.pinned_http.is_none());
+
+        client.conf.server = Some("http://gateway.example.test".to_string());
+        let http = client.vpn_api_route("192.0.2.1", 8443).unwrap();
+        assert_eq!(http.url.as_str(), "http://192.0.2.1:8443/");
+        assert!(http.pinned_http.is_none());
     }
 
     #[test]
